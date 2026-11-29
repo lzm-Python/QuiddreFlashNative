@@ -116,7 +116,7 @@ std::wstring SamsungMode(const UsbNode& node) {
 }
 
 std::wstring AppleName(const UsbNode& node) {
-    text = Lower(node.friendly + L" " + node.desc);
+    std::wstring text = Lower(node.friendly + L" " + node.desc);
     if (Contains(text, L"iphone")) return L"iPhone";
     if (Contains(text, L"ipad")) return L"iPad";
     if (Contains(text, L"ipod")) return L"iPod";
