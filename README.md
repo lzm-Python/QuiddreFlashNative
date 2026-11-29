@@ -40,7 +40,7 @@ pwsh -File build.ps1
 
 脚本默认在 `D:\VSBuildTools\VC\Auxiliary\Build\vcvars64.bat` 找编译环境，换机器改 `$VcVars` 即可。产物 `dist\QuiddreFlash.exe`。
 
-仓库里 `res/app.ico` 以 base64 存放（`res/app.ico.b64`），因为文本推送渠道不能传二进制；`build.ps1` 首次运行会自动解码还原，`docs/preview_devices.png.b64` 同理。
+仓库只收源码，不收二进制。`res/app.ico` 缺失时，`build.ps1` 会调 `tools/make_icon.py`（Pillow，按 `src/ui.cpp` 里同一套几何重绘 Q 环与折线尾），生成多尺寸 ico 后再编译。
 
 ## 目录
 
@@ -54,7 +54,9 @@ src/
   theme.h       配色与尺寸（DIP）
 res/
   app.rc        图标资源
-  app.ico.b64   多尺寸图标（base64）
+  app.ico       多尺寸图标（本地生成，不入库）
+tools/
+  make_icon.py  按 UI 同源几何重绘图标
 build.ps1       编译脚本（静态链接、LTCG、大小优化）
 ```
 

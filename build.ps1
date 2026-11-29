@@ -1,4 +1,5 @@
-$ErrorActionPreference = "Stop"
+$
+ErrorActionPreference = "Stop"
 
 # Build Quiddre Flash (native) into a single small exe.
 # Usage:  pwsh -File build.ps1
@@ -6,15 +7,14 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
 
-# The icon is stored as base64 in the repo (binary files are not committed),
-# so rebuilds after a fresh clone need this restore step first.
+# The repo carries source only, so a fresh clone has no binary icon.
+# tools\make_icon.py redraws it from the same geometry used by src/ui.cpp.
 if (-not (Test-Path "$Root\res\app.ico")) {
-    if (Test-Path "$Root\res\app.ico.b64") {
-        $b64 = (Get-Content "$Root\res\app.ico.b64" -Raw).Trim()
-        [IO.File]::WriteAllBytes("$Root\res\app.ico", [Convert]::FromBase64String($b64))
-        Write-Host "restored res\app.ico from base64"
+    if (Test-Path "$Root\tools\make_icon.py") {
+        python "$Root\tools\make_icon.py" "$Root\res\app.ico"
+        if (-not (Test-Path "$Root\res\app.ico")) { throw "icon generation failed" }
     } else {
-        throw "missing res\app.ico (and no res\app.ico.b64 to restore from)"
+        throw "missing res\app.ico and tools\make_icon.py"
     }
 }
 
