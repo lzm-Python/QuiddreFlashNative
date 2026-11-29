@@ -1,0 +1,714 @@
+#include "ui.h"
+
+#include "device.h"
+#include "theme.h"
+
+#include <d2d1.h>
+#include <dwrite.h>
+#include <windows.h>
+
+#include <string>
+#include <vector>
+
+namespace {
+
+template <class T>
+struct Com {
+    T* p = nullptr;
+
+    Com() = default;
+    Com(const Com&) = delete;
+    Com& operator=(const Com&) = delete;
+    Com(Com&& other) noexcept : p(other.p) { other.p = nullptr; }
+    Com& operator=(Com&& other) noexcept {
+        if (this != &other) {
+            reset();
+            p = other.p;
+            other.p = nullptr;
+        }
+        return *this;
+    }
+    ~Com() { reset(); }
+
+    T* operator->() const { return p; }
+    T* get() const { return p; }
+    T** addr() { return &p; }
+    bool ok() const { return p != nullptr; }
+
+    void reset() {
+        if (p) {
+            p->Release();
+            p = nullptr;
+        }
+    }
+};
+
+struct Fonts {
+    Com<IDWriteTextFormat> brand;
+    Com<IDWriteTextFormat> brandSub;
+    Com<IDWriteTextFormat> section;
+    Com<IDWriteTextFormat> cardName;
+    Com<IDWriteTextFormat> cardDesc;
+    Com<IDWriteTextFormat> pill;
+    Com<IDWriteTextFormat> detailName;
+    Com<IDWriteTextFormat> detailDesc;
+    Com<IDWriteTextFormat> fieldLabel;
+    Com<IDWriteTextFormat> fieldValue;
+    Com<IDWriteTextFormat> mono;
+    Com<IDWriteTextFormat> emptyTitle;
+    Com<IDWriteTextFormat> hintLeft;
+    Com<IDWriteTextFormat> hintCenter;
+    Com<IDWriteTextFormat> status;
+};
+
+Com<ID2D1Factory> g_factory;
+Com<IDWriteFactory> g_dwrite;
+Com<ID2D1HwndRenderTarget> g_rt;
+Com<ID2D1StrokeStyle> g_roundStroke;
+Fonts g_fonts;
+
+HWND g_hwnd = nullptr;
+std::vector<Device> g_devices;
+std::wstring g_signature;
+std::wstring g_selected;
+std::wstring g_status = L"USB 枚举就绪 · 等待设备接入";
+
+float g_width = 1180.0f;   // client size in DIP
+float g_height = 760.0f;
+float g_scroll = 0.0f;
+float g_maxScroll = 0.0f;
+int g_hover = -1;
+bool g_buttonHover = false;
+
+constexpr wchar_t APP_TITLE[] = L"Quiddre Flash";
+constexpr wchar_t APP_SUB[] = L"iOS & Samsung 设备工具";
+
+D2D1_RECT_F R(float l, float t, float r, float b) { return D2D1_RECT_F{l, t, r, b}; }
+
+float TextWidth(const std::wstring& s, float size) {
+    float w = 0.0f;
+    for (wchar_t c : s) {
+        if (c >= 0x2E80) w += size;                 // CJK full width
+        else if (c >= L'A' && c <= L'Z') w += size * 0.62f;
+        else if (c == L' ') w += size * 0.30f;
+        else w += size * 0.54f;
+    }
+    return w;
+}
+
+struct Pool {
+    ID2D1RenderTarget* rt;
+    std::vector<ID2D1SolidColorBrush*> brushes;
+
+    explicit Pool(ID2D1RenderTarget* target) : rt(target) {}
+    ~Pool() {
+        for (auto* b : brushes) b->Release();
+    }
+
+    ID2D1SolidColorBrush* Get(D2D1_COLOR_F c) {
+        ID2D1SolidColorBrush* b = nullptr;
+        if (SUCCEEDED(rt->CreateSolidColorBrush(c, &b))) brushes.push_back(b);
+        return b;
+    }
+};
+
+void FillRect(ID2D1RenderTarget* rt, Pool& pool, D2D1_RECT_F r, D2D1_COLOR_F c) {
+    rt->FillRectangle(r, pool.Get(c));
+}
+
+void FillRound(ID2D1RenderTarget* rt, Pool& pool, D2D1_RECT_F r, float rad, D2D1_COLOR_F c) {
+    rt->FillRoundedRectangle(D2D1_ROUNDED_RECT{r, rad, rad}, pool.Get(c));
+}
+
+void StrokeRound(ID2D1RenderTarget* rt, Pool& pool, D2D1_RECT_F r, float rad,
+                 D2D1_COLOR_F c, float width = 1.0f) {
+    ID2D1SolidColorBrush* b = pool.Get(c);
+    if (!b) return;
+    rt->DrawRoundedRectangle(D2D1_ROUNDED_RECT{r, rad, rad}, b, width);
+}
+
+void Text(ID2D1RenderTarget* rt, Pool& pool, IDWriteTextFormat* fmt, D2D1_RECT_F r,
+          D2D1_COLOR_F c, const std::wstring& s) {
+    if (!fmt || s.empty()) return;
+    ID2D1SolidColorBrush* b = pool.Get(c);
+    if (!b) return;
+    rt->DrawTextW(s.c_str(), (UINT32)s.size(), fmt, r, b,
+                  D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+IDWriteTextFormat* MakeFormat(const wchar_t* family, DWRITE_FONT_WEIGHT weight, float size,
+                              DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
+                              bool wrap = false) {
+    IDWriteTextFormat* fmt = nullptr;
+    if (FAILED(g_dwrite->CreateTextFormat(family, nullptr, weight,
+                                          DWRITE_FONT_STYLE_NORMAL,
+                                          DWRITE_FONT_STRETCH_NORMAL, size,
+                                          L"zh-cn", &fmt))) {
+        return nullptr;
+    }
+    fmt->SetTextAlignment(align);
+    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    fmt->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+    return fmt;
+}
+
+bool CreateFonts() {
+    const wchar_t* ui_font = L"Microsoft YaHei UI";
+    const wchar_t* mono_font = L"Consolas";
+
+    g_fonts.brand.reset();
+    g_fonts.brand.p = MakeFormat(ui_font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0f);
+    g_fonts.brandSub.p = MakeFormat(ui_font, DWRITE_FONT_WEIGHT_NORMAL, 11.0f);
+    g_fonts.section.p = MakeFormat(ui_font, DWRITE_FONT_WEIGHT_NORMAL, 12.0f);
+    g_fonts.cardName.p = MakeFormat(ui_font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0f);
+    g_fonts.cardDesc.p = MakeFormat(ui_font, DWRITE_FONT_WEIGHT_NORMAL, 11.0f);
+    g_fonts.pill.p = MakeFormat(ui_font, DWRITE_FONT_WEIGHT_NORMAL, 11.0f,
+                                DWRITE_TEXT_ALIGNMENT_CENTER);
+    g_fonts.detailName.p = MakeFormat(ui_font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 22.0f);
+    g_fonts.detailDesc.p = MakeFormat(ui_font, DWRITE_FONT_WEIGHT_NORMAL, 12.0f);
+    g_fonts.fieldLabel.p = MakeFormat(ui_font, DWRITE_FONT_WEIGHT_NORMAL, 12.0f);
+    g_fonts.fieldValue.p = MakeFormat(ui_font, DWRITE_FONT_WEIGHT_NORMAL, 12.0f);
+    g_fonts.mono.p = MakeFormat(mono_font, DWRITE_FONT_WEIGHT_NORMAL, 12.0f);
+    g_fonts.emptyTitle.p = MakeFormat(ui_font, DWRITE_FONT_WEIGHT_NORMAL, 15.0f,
+                                      DWRITE_TEXT_ALIGNMENT_CENTER);
+    g_fonts.hintLeft.p = MakeFormat(ui_font, DWRITE_FONT_WEIGHT_NORMAL, 12.0f,
+                                    DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    g_fonts.hintCenter.p = MakeFormat(ui_font, DWRITE_FONT_WEIGHT_NORMAL, 12.0f,
+                                      DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    g_fonts.status.p = MakeFormat(ui_font, DWRITE_FONT_WEIGHT_NORMAL, 11.0f);
+
+    return g_fonts.brand.ok() && g_fonts.mono.ok() && g_fonts.hintLeft.ok();
+}
+
+void DiscardTarget() {
+    g_rt.reset();
+}
+
+bool EnsureTarget() {
+    if (g_rt.ok()) return true;
+    if (!g_factory.ok() || !g_hwnd) return false;
+
+    RECT rc{};
+    GetClientRect(g_hwnd, &rc);
+    UINT pxW = (UINT)(rc.right - rc.left);
+    UINT pxH = (UINT)(rc.bottom - rc.top);
+    if (pxW == 0 || pxH == 0) return false;
+
+    float dpi = (float)GetDpiForWindow(g_hwnd);
+
+    D2D1_RENDER_TARGET_PROPERTIES props{};
+    props.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+    props.pixelFormat = D2D1_PIXEL_FORMAT{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE};
+    props.dpiX = dpi;
+    props.dpiY = dpi;
+    props.usage = D2D1_RENDER_TARGET_USAGE_NONE;
+    props.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
+
+    D2D1_HWND_RENDER_TARGET_PROPERTIES hprops{};
+    hprops.hwnd = g_hwnd;
+    hprops.pixelSize = D2D1_SIZE_U{pxW, pxH};
+    hprops.presentOptions = D2D1_PRESENT_OPTIONS_NONE;
+
+    ID2D1HwndRenderTarget* rt = nullptr;
+    if (FAILED(g_factory->CreateHwndRenderTarget(props, hprops, &rt))) return false;
+
+    g_rt.p = rt;
+    g_rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    g_rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    return true;
+}
+
+void SyncMetrics() {
+    float dpi = (float)GetDpiForWindow(g_hwnd);
+    RECT rc{};
+    GetClientRect(g_hwnd, &rc);
+    g_width = (float)(rc.right - rc.left) * 96.0f / dpi;
+    g_height = (float)(rc.bottom - rc.top) * 96.0f / dpi;
+}
+
+D2D1_RECT_F CardRect(int index) {
+    float top = th::HEADER_H + 16.0f + 18.0f + 10.0f;
+    float y = top + index * (th::CARD_H + th::CARD_GAP) - g_scroll;
+    return R(th::MARGIN, y, th::MARGIN + th::LIST_W, y + th::CARD_H);
+}
+
+D2D1_RECT_F ListViewport() {
+    float top = th::HEADER_H + 16.0f + 18.0f + 10.0f;
+    float bottom = g_height - th::FOOTER_H - 16.0f;
+    return R(th::MARGIN, top, th::MARGIN + th::LIST_W, bottom);
+}
+
+D2D1_RECT_F DetailRect() {
+    float left = th::MARGIN + th::LIST_W + th::GAP;
+    float top = th::HEADER_H + 16.0f;
+    float bottom = g_height - th::FOOTER_H - 16.0f;
+    return R(left, top, g_width - th::MARGIN, bottom);
+}
+
+D2D1_RECT_F RescanRect() {
+    float w = 96.0f;
+    float h = 32.0f;
+    float y = (th::HEADER_H - h) / 2.0f;
+    return R(g_width - th::MARGIN - w, y, g_width - th::MARGIN, y + h);
+}
+
+D2D1_COLOR_F PillTextColor(const std::wstring& mode) {
+    if (mode == L"dfu" || mode == L"recovery" || mode == L"download") return th::col(th::OK_HEX);
+    if (mode == L"normal") return th::col(th::INFO_HEX);
+    return th::col(th::MUTED_HEX);
+}
+
+D2D1_COLOR_F PillBackColor(const std::wstring& mode) {
+    if (mode == L"dfu" || mode == L"recovery" || mode == L"download") return th::col(th::OK_HEX, 0.16f);
+    if (mode == L"normal") return th::col(th::INFO_HEX, 0.16f);
+    return th::col(th::SURFACE3_HEX);
+}
+
+// 44 px platform mark: rounded body plus notch (Apple) or punch hole (Samsung).
+void DrawBadge(ID2D1RenderTarget* rt, Pool& pool, float x, float y, const std::wstring& platform) {
+    FillRound(rt, pool, R(x, y, x + 44.0f, y + 44.0f), 10.0f, th::col(th::SURFACE3_HEX));
+
+    D2D1_COLOR_F tint = (platform == L"Samsung") ? th::col(th::INFO_HEX) : th::col(th::ACCENT_SOFT_HEX);
+    rt->DrawRoundedRectangle(
+        D2D1_ROUNDED_RECT{R(x + 12.5f, y + 5.5f, x + 31.5f, y + 38.5f), 5.5f, 5.5f},
+        pool.Get(tint), 1.6f);
+
+    if (platform == L"Apple") {
+        FillRound(rt, pool, R(x + 18.0f, y + 4.4f, x + 26.0f, y + 7.8f), 1.7f, tint);
+    } else {
+        rt->FillEllipse(D2D1_ELLIPSE{D2D1_POINT_2F{x + 22.0f, y + 9.8f}, 1.5f, 1.5f},
+                        pool.Get(tint));
+    }
+}
+
+void DrawLogo(ID2D1RenderTarget* rt, Pool& pool, float x, float y, float size) {
+    D2D1_GRADIENT_STOP stops[2];
+    stops[0].position = 0.0f;
+    stops[0].color = th::col(0x7C3AED);
+    stops[1].position = 1.0f;
+    stops[1].color = th::col(0xA78BFA);
+
+    ID2D1GradientStopCollection* coll = nullptr;
+    if (FAILED(rt->CreateGradientStopCollection(stops, 2, &coll))) return;
+
+    ID2D1LinearGradientBrush* brush = nullptr;
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lp{};
+    lp.startPoint = D2D1_POINT_2F{x, y};
+    lp.endPoint = D2D1_POINT_2F{x + size, y + size};
+    D2D1_BRUSH_PROPERTIES bp{};
+    bp.opacity = 1.0f;
+    bp.transform = D2D1_MATRIX_3X2_F{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    if (FAILED(rt->CreateLinearGradientBrush(lp, bp, coll, &brush))) {
+        coll->Release();
+        return;
+    }
+
+    rt->FillRoundedRectangle(D2D1_ROUNDED_RECT{R(x, y, x + size, y + size), 10.0f, 10.0f}, brush);
+    brush->Release();
+    coll->Release();
+
+    float cx = x + size * 0.5f;
+    float cy = y + size * 0.44f;
+    float radius = size * 0.20f;
+    float strokeW = size * 0.088f;
+
+    D2D1_COLOR_F white = th::col(0xFFFFFF);
+    ID2D1SolidColorBrush* wb = pool.Get(white);
+    if (!wb) return;
+
+    rt->DrawEllipse(D2D1_ELLIPSE{D2D1_POINT_2F{cx, cy}, radius, radius}, wb, strokeW);
+
+    // Lightning tail: two straight segments, round caps.
+    ID2D1PathGeometry* geo = nullptr;
+    ID2D1GeometrySink* sink = nullptr;
+    if (SUCCEEDED(g_factory->CreatePathGeometry(&geo)) &&
+        SUCCEEDED(geo->Open(&sink))) {
+        sink->BeginFigure(D2D1_POINT_2F{cx + radius * 0.62f, cy + radius * 0.62f},
+                          D2D1_FIGURE_BEGIN_FILLED);
+        sink->AddLine(D2D1_POINT_2F{cx + radius * 1.28f, cy + radius * 1.34f});
+        sink->AddLine(D2D1_POINT_2F{cx + radius * 0.30f, cy + radius * 1.10f});
+        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        sink->Close();
+        rt->DrawGeometry(geo, wb, strokeW, g_roundStroke.get());
+        sink->Release();
+    }
+    if (geo) geo->Release();
+}
+
+void DrawHeader(ID2D1RenderTarget* rt, Pool& pool) {
+    FillRect(rt, pool, R(0, 0, g_width, th::HEADER_H), th::col(th::SURFACE_HEX));
+    FillRect(rt, pool, R(0, th::HEADER_H - 1, g_width, th::HEADER_H), th::col(th::BORDER_HEX));
+
+    DrawLogo(rt, pool, th::MARGIN, (th::HEADER_H - 46.0f) / 2.0f, 46.0f);
+
+    Text(rt, pool, g_fonts.brand.get(), R(84, 16, g_width - 260, 44),
+         th::col(th::TEXT_HEX), APP_TITLE);
+
+    std::wstring sub = APP_SUB;
+    Text(rt, pool, g_fonts.brandSub.get(), R(85, 46, g_width - 260, 64),
+         th::col(th::MUTED_HEX), sub);
+
+    wchar_t count[64];
+    if (g_devices.empty()) swprintf_s(count, L"未检测到设备");
+    else swprintf_s(count, L"%zu 台设备在线", g_devices.size());
+
+    float btnX = RescanRect().left;
+    float cw = TextWidth(count, 11.0f);
+    Text(rt, pool, g_fonts.brandSub.get(),
+         R(btnX - 16.0f - cw, 32, btnX - 16.0f, 50), th::col(th::MUTED_HEX), count);
+
+    D2D1_RECT_F btn = RescanRect();
+    D2D1_COLOR_F btnBg = g_buttonHover ? th::col(th::SURFACE2_HEX) : th::col(th::SURFACE2_HEX, 0.85f);
+    FillRound(rt, pool, btn, 8.0f, btnBg);
+    StrokeRound(rt, pool, btn, 8.0f, g_buttonHover ? th::col(th::ACCENT_HEX) : th::col(th::BORDER_HEX));
+    Text(rt, pool, g_fonts.pill.get(), R(btn.left, btn.top + 9, btn.right, btn.bottom),
+         th::col(th::TEXT_HEX), L"重新扫描");
+}
+
+void DrawCard(ID2D1RenderTarget* rt, Pool& pool, D2D1_RECT_F r, const Device& d,
+              bool selected, bool hover) {
+    D2D1_COLOR_F bg = (selected || hover) ? th::col(th::SURFACE2_HEX) : th::col(th::SURFACE_HEX);
+    FillRound(rt, pool, r, th::RADIUS, bg);
+    StrokeRound(rt, pool, r, th::RADIUS,
+                selected ? th::col(th::ACCENT_HEX) : th::col(th::BORDER_HEX));
+
+    DrawBadge(rt, pool, r.left + 12.0f, r.top + 18.0f, d.platform);
+
+    Text(rt, pool, g_fonts.cardName.get(), R(r.left + 68.0f, r.top + 12.0f, r.right - 12.0f, r.top + 34.0f),
+         th::col(th::TEXT_HEX), d.name);
+    Text(rt, pool, g_fonts.cardDesc.get(), R(r.left + 68.0f, r.top + 36.0f, r.right - 100.0f, r.top + 54.0f),
+         th::col(th::MUTED_HEX), d.serial);
+
+    float pw = TextWidth(d.modeLabel, 11.0f) + 16.0f;
+    D2D1_RECT_F pill = R(r.right - 12.0f - pw, r.top + 30.0f, r.right - 12.0f, r.top + 50.0f);
+    FillRound(rt, pool, pill, 8.0f, PillBackColor(d.mode));
+    Text(rt, pool, g_fonts.pill.get(), R(pill.left, pill.top + 5.0f, pill.right, pill.bottom),
+         PillTextColor(d.mode), d.modeLabel);
+}
+
+void DrawList(ID2D1RenderTarget* rt, Pool& pool) {
+    wchar_t title[64];
+    if (g_devices.empty()) swprintf_s(title, L"已连接设备");
+    else swprintf_s(title, L"已连接设备　%zu", g_devices.size());
+    Text(rt, pool, g_fonts.section.get(), R(th::MARGIN, th::HEADER_H + 16, th::MARGIN + th::LIST_W, th::HEADER_H + 34),
+         th::col(th::MUTED_HEX), title);
+
+    D2D1_RECT_F view = ListViewport();
+    rt->PushAxisAlignedClip(view, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    for (size_t i = 0; i < g_devices.size(); ++i) {
+        D2D1_RECT_F r = CardRect((int)i);
+        if (r.bottom < view.top || r.top > view.bottom) continue;
+        bool selected = g_devices[i].key() == g_selected;
+        DrawCard(rt, pool, r, g_devices[i], selected, g_hover == (int)i);
+    }
+    rt->PopAxisAlignedClip();
+}
+
+void Hairline(ID2D1RenderTarget* rt, Pool& pool, float x0, float x1, float y) {
+    FillRect(rt, pool, R(x0, y, x1, y + 1.0f), th::col(th::BORDER_HEX));
+}
+
+float DrawRow(ID2D1RenderTarget* rt, Pool& pool, float x, float y, float width,
+              const std::wstring& label, const std::wstring& value, bool mono = false) {
+    Text(rt, pool, g_fonts.fieldLabel.get(), R(x, y, x + 104.0f, y + 20.0f),
+         th::col(th::MUTED_HEX), label);
+    Text(rt, pool, mono ? g_fonts.mono.get() : g_fonts.fieldValue.get(),
+         R(x + 120.0f, y, x + width, y + 20.0f), th::col(th::TEXT_HEX), value);
+    return y + 22.0f;
+}
+
+void DrawDetail(ID2D1RenderTarget* rt, Pool& pool) {
+    D2D1_RECT_F panel = DetailRect();
+    FillRound(rt, pool, panel, th::RADIUS, th::col(th::SURFACE_HEX));
+    StrokeRound(rt, pool, panel, th::RADIUS, th::col(th::BORDER_HEX));
+
+    rt->PushAxisAlignedClip(panel, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    const Device* dev = nullptr;
+    for (const auto& d : g_devices) {
+        if (d.key() == g_selected) {
+            dev = &d;
+            break;
+        }
+    }
+
+    float x = panel.left + th::PAD;
+    float width = (panel.right - th::PAD) - x;
+
+    if (!dev) {
+        float mid = (panel.top + panel.bottom) / 2.0f;
+        Text(rt, pool, g_fonts.emptyTitle.get(), R(x, mid - 30, x + width, mid - 4),
+             th::col(th::TEXT_HEX), L"未检测到设备");
+        Text(rt, pool, g_fonts.hintCenter.get(), R(x, mid - 2, x + width, mid + 44),
+             th::col(th::MUTED_HEX),
+             L"用数据线连接 iPhone 或 Galaxy 设备后会自动出现。\nDFU / 恢复模式 / Download 模式同样可以识别。");
+        rt->PopAxisAlignedClip();
+        return;
+    }
+
+    float y = panel.top + 22.0f;
+    Text(rt, pool, g_fonts.detailName.get(), R(x, y, x + width, y + 30),
+         th::col(th::TEXT_HEX), dev->name);
+    y += 32.0f;
+    Text(rt, pool, g_fonts.detailDesc.get(), R(x, y, x + width, y + 18),
+         th::col(th::MUTED_HEX), dev->desc.empty() ? L"—" : dev->desc);
+    y += 26.0f;
+
+    auto section = [&](const wchar_t* name) {
+        Text(rt, pool, g_fonts.section.get(), R(x, y, x + width, y + 18),
+             th::col(th::MUTED_HEX), name);
+        y += 22.0f;
+        Hairline(rt, pool, x, x + width, y);
+        y += 10.0f;
+    };
+
+    section(L"基本信息");
+    y = DrawRow(rt, pool, x, y, width, L"平台", dev->platform);
+    y = DrawRow(rt, pool, x, y, width, L"设备名称", dev->name);
+    if (!dev->model.empty())
+        y = DrawRow(rt, pool, x, y, width, L"型号标识", dev->model, true);
+    y = DrawRow(rt, pool, x, y, width, L"当前模式", dev->modeLabel);
+    y = DrawRow(rt, pool, x, y, width, L"序列号", dev->serial, true);
+
+    y += 10.0f;
+    section(L"连接信息");
+    wchar_t vpid[64];
+    swprintf_s(vpid, L"%04X / %04X", dev->vid, dev->pid);
+    y = DrawRow(rt, pool, x, y, width, L"VID / PID", vpid, true);
+    y = DrawRow(rt, pool, x, y, width, L"设备描述", dev->desc.empty() ? L"—" : dev->desc);
+    y = DrawRow(rt, pool, x, y, width, L"端口位置", dev->location.empty() ? L"—" : dev->location, true);
+    y = DrawRow(rt, pool, x, y, width, L"连接方式", L"USB");
+
+    y += 10.0f;
+    section(L"当前可执行操作");
+
+    std::wstring caps;
+    for (const auto& c : dev->capabilities()) {
+        if (!caps.empty()) caps += L"、";
+        caps += c;
+    }
+    y = DrawRow(rt, pool, x, y, width, L"能力", caps);
+
+    std::wstring note;
+    if (dev->mode == L"dfu") note = L"设备处于 DFU，屏幕无显示，属正常状态。";
+    else if (dev->mode == L"recovery") note = L"设备处于恢复模式，可按组合键退出或进入刷机流程。";
+    else if (dev->mode == L"download") note = L"设备处于 Download 模式，可直接进入固件刷写流程。";
+    else note = L"正常模式仅可读取信息，刷机需先进入低层模式。";
+
+    Text(rt, pool, g_fonts.hintLeft.get(), R(x, y + 6, x + width, y + 52),
+         th::col(th::MUTED_HEX), note);
+
+    rt->PopAxisAlignedClip();
+}
+
+void DrawFooter(ID2D1RenderTarget* rt, Pool& pool) {
+    float top = g_height - th::FOOTER_H;
+    FillRect(rt, pool, R(0, top, g_width, g_height), th::col(th::SURFACE_HEX));
+    FillRect(rt, pool, R(0, top, g_width, top + 1), th::col(th::BORDER_HEX));
+
+    Text(rt, pool, g_fonts.status.get(), R(th::MARGIN + 4, top + 9, g_width / 2, top + 28),
+         th::col(th::MUTED_HEX), g_status);
+
+    std::wstring version = L"Quiddre Flash 1.0.0";
+    float vw = TextWidth(version, 11.0f);
+    Text(rt, pool, g_fonts.status.get(), R(g_width - 24 - vw, top + 9, g_width - 24, top + 28),
+         th::col(th::MUTED_HEX), version);
+}
+
+void DrawAll() {
+    if (!EnsureTarget()) return;
+
+    SyncMetrics();
+    g_rt->BeginDraw();
+    g_rt->SetTransform(D2D1_MATRIX_3X2_F{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f});
+
+    Pool pool(g_rt.get());
+    g_rt->Clear(th::col(th::BG_HEX));
+
+    DrawHeader(g_rt.get(), pool);
+    DrawList(g_rt.get(), pool);
+    DrawDetail(g_rt.get(), pool);
+    DrawFooter(g_rt.get(), pool);
+
+    HRESULT hr = g_rt->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) DiscardTarget();
+}
+
+void ClampScroll() {
+    float viewH = ListViewport().bottom - ListViewport().top;
+    float contentH = g_devices.empty() ? 0.0f
+                                       : g_devices.size() * (th::CARD_H + th::CARD_GAP) - th::CARD_GAP;
+    g_maxScroll = contentH > viewH ? contentH - viewH : 0.0f;
+    if (g_scroll > g_maxScroll) g_scroll = g_maxScroll;
+    if (g_scroll < 0.0f) g_scroll = 0.0f;
+}
+
+}  // namespace
+
+namespace ui {
+
+bool Create(HWND hwnd) {
+    g_hwnd = hwnd;
+
+    if (!g_factory.ok()) {
+        D2D1_FACTORY_OPTIONS opts{};
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory),
+                                     &opts, (void**)g_factory.addr()))) {
+            return false;
+        }
+    }
+
+    if (!g_dwrite.ok()) {
+        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                       (IUnknown**)g_dwrite.addr()))) {
+            return false;
+        }
+    }
+
+    if (!g_roundStroke.ok()) {
+        D2D1_STROKE_STYLE_PROPERTIES sp{};
+        sp.startCap = D2D1_CAP_STYLE_ROUND;
+        sp.endCap = D2D1_CAP_STYLE_ROUND;
+        sp.dashCap = D2D1_CAP_STYLE_ROUND;
+        sp.lineJoin = D2D1_LINE_JOIN_ROUND;
+        g_factory->CreateStrokeStyle(sp, nullptr, 0, g_roundStroke.addr());
+    }
+
+    if (!CreateFonts()) return false;
+    return EnsureTarget();
+}
+
+void Destroy() {
+    g_fonts = Fonts{};
+    g_roundStroke.reset();
+    g_rt.reset();
+    g_dwrite.reset();
+    g_factory.reset();
+}
+
+void Paint(HWND hwnd) {
+    (void)hwnd;
+    DrawAll();
+}
+
+void Resize() { SyncMetrics(); }
+
+bool RebuildTarget(HWND hwnd) {
+    (void)hwnd;
+    DiscardTarget();
+    return EnsureTarget();
+}
+
+void Refresh(HWND hwnd, bool force) {
+    std::vector<Device> devices = ClassifyDevices(EnumerateUsbNodes());
+    std::wstring sig = DeviceSignature(devices);
+
+    bool changed = force || sig != g_signature || devices.size() != g_devices.size();
+    if (!changed) return;
+
+    g_devices = std::move(devices);
+    g_signature = sig;
+
+    bool stillThere = false;
+    for (const auto& d : g_devices) {
+        if (d.key() == g_selected) {
+            stillThere = true;
+            break;
+        }
+    }
+    if (!stillThere) g_selected = g_devices.empty() ? L"" : g_devices.front().key();
+
+    ClampScroll();
+
+    if (g_devices.empty()) {
+        g_status = L"USB 枚举就绪 · 等待设备接入";
+    } else {
+        std::wstring modes;
+        std::vector<std::wstring> seen;
+        for (const auto& d : g_devices) {
+            bool dup = false;
+            for (const auto& s : seen) {
+                if (s == d.modeLabel) dup = true;
+            }
+            if (dup) continue;
+            seen.push_back(d.modeLabel);
+            if (!modes.empty()) modes += L" · ";
+            modes += d.modeLabel;
+        }
+        g_status = L"USB 枚举就绪 · " + modes;
+    }
+
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void MouseMove(HWND hwnd, int px, int py) {
+    (void)hwnd;
+    float dpi = (float)GetDpiForWindow(g_hwnd);
+    float x = px * 96.0f / dpi;
+    float y = py * 96.0f / dpi;
+
+    D2D1_RECT_F btn = RescanRect();
+    bool overBtn = x >= btn.left && x <= btn.right && y >= btn.top && y <= btn.bottom;
+    if (overBtn != g_buttonHover) {
+        g_buttonHover = overBtn;
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+    }
+
+    int hover = -1;
+    D2D1_RECT_F view = ListViewport();
+    if (x >= view.left && x <= view.right && y >= view.top && y <= view.bottom) {
+        for (size_t i = 0; i < g_devices.size(); ++i) {
+            D2D1_RECT_F r = CardRect((int)i);
+            if (y >= r.top && y <= r.bottom) {
+                hover = (int)i;
+                break;
+            }
+        }
+    }
+    if (hover != g_hover) {
+        g_hover = hover;
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+    }
+}
+
+void MouseLeave(HWND hwnd) {
+    if (g_hover != -1 || g_buttonHover) {
+        g_hover = -1;
+        g_buttonHover = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+}
+
+void LeftDown(HWND hwnd, int px, int py) {
+    float dpi = (float)GetDpiForWindow(g_hwnd);
+    float x = px * 96.0f / dpi;
+    float y = py * 96.0f / dpi;
+
+    D2D1_RECT_F btn = RescanRect();
+    if (x >= btn.left && x <= btn.right && y >= btn.top && y <= btn.bottom) {
+        Refresh(hwnd, true);
+        return;
+    }
+
+    D2D1_RECT_F view = ListViewport();
+    if (x >= view.left && x <= view.right && y >= view.top && y <= view.bottom) {
+        for (size_t i = 0; i < g_devices.size(); ++i) {
+            D2D1_RECT_F r = CardRect((int)i);
+            if (y >= r.top && y <= r.bottom) {
+                g_selected = g_devices[i].key();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return;
+            }
+        }
+    }
+}
+
+void Wheel(HWND hwnd, int delta) {
+    if (g_maxScroll <= 0.0f) return;
+    g_scroll -= (float)delta / (float)WHEEL_DELTA * 60.0f;
+    if (g_scroll < 0.0f) g_scroll = 0.0f;
+    if (g_scroll > g_maxScroll) g_scroll = g_maxScroll;
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+}  // namespace ui
