@@ -39,7 +39,7 @@ jobs:
           draft: false
           prerelease: false
           body: |
-            æ­£å ... 原版首版（Win32 + Direct2D 自绘），单文件不依赖运行时。
+            原生版首版（Win32 + Direct2D 自绘），单文件不依赖运行时。
 
             - 识别 Apple 与 Samsung 设备，含 DFU / Recovery / Download 模式
             - 265 KB，静态链接 CRT，无 DLL 依赖
