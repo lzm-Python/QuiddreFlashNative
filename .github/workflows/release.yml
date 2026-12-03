@@ -1,0 +1,51 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        shell: pwsh
+        run: python -m pip install --disable-pip-version-check --quiet pillow
+
+      - name: Build
+        shell: pwsh
+        run: ./build.ps1
+
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash dist\QuiddreFlash.exe -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item dist\QuiddreFlash.exe).Length
+          "SHA256 $h`nSIZE   $size bytes" | Set-Content dist\QuiddreFlash.exe.sha256 -Encoding ASCII
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: Quiddre Flash 1.0.0
+          draft: false
+          prerelease: false
+          body: |
+            æ­£å ... 原版首版（Win32 + Direct2D 自绘），单文件不依赖运行时。
+
+            - 识别 Apple 与 Samsung 设备，含 DFU / Recovery / Download 模式
+            - 265 KB，静态链接 CRT，无 DLL 依赖
+            - 校验和见 QuiddreFlash.exe.sha256
+
+            源码即本仓库，构建命令 `pwsh -File build.ps1`。
+          files: |
+            dist/QuiddreFlash.exe
+            dist/QuiddreFlash.exe.sha256
