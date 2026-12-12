@@ -513,6 +513,11 @@ void DrawFooter(ID2D1RenderTarget* rt, Pool& pool) {
     float vw = TextWidth(version, 11.0f);
     Text(rt, pool, g_fonts.status.get(), R(g_width - 24 - vw, top + 9, g_width - 24, top + 28),
          th::col(th::MUTED_HEX), version);
+
+    Text(rt, pool, g_fonts.status.get(), R(24, top + 24, g_width - 24, top + 38),
+         th::col(th::MUTED_HEX), L"© 2026 Quiddre (LZM). All Rights Reserved.");
+    Text(rt, pool, g_fonts.status.get(), R(24, top + 32, g_width - 24, top + 45),
+         th::col(th::MUTED_HEX), L"本软件为 Quiddre 生态系统的一部分，遵循开源协议，30年不闭源。");
 }
 
 void DrawAll() {
